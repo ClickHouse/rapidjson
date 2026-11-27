@@ -994,6 +994,17 @@ private:
             return stack_.template Push<Ch>(count);
         }
 
+#if defined(RAPIDJSON_BOUNDED_SCANCOPY_NEON) || defined(RAPIDJSON_BOUNDED_SCANCOPY_SSE2)
+        // Commits count characters, and slack characters from the returned pointer are writable
+        // (count <= slack), so a caller can store a whole vector and keep only its prefix.
+        RAPIDJSON_FORCEINLINE void* PushWithSlack(SizeType count, SizeType slack) {
+            RAPIDJSON_ASSERT(count <= slack);
+            stack_.template Reserve<Ch>(slack);
+            length_ += count;
+            return stack_.template PushUnsafe<Ch>(count);
+        }
+#endif
+
         size_t Length() const { return length_; }
 
         Ch* Pop() {
@@ -1172,10 +1183,8 @@ private:
             // cl.exe does not reach it at all: RAPIDJSON_BOUNDED_SCANCOPY_SSE2 needs __SSE2__ with __x86_64__/__i386__.
             const SizeType length = static_cast<SizeType>(__builtin_ffs(r) - 1);
             if (length != 0) {
-                char* q = reinterpret_cast<char*>(os.Push(length));
-                for (SizeType i = 0; i < length; i++)
-                    q[i] = p[i];
-
+                // Store the whole block; only its first length bytes are committed.
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(os.PushWithSlack(length, 16)), s);
                 p += length;
             }
             return p;
@@ -1214,10 +1223,8 @@ private:
                 continue;
             }
             if (length != 0) {
-                char* q = reinterpret_cast<char*>(os.Push(length));
-                for (SizeType i = 0; i < length; i++)
-                    q[i] = p[i];
-
+                // Store the whole block; only its first length bytes are committed.
+                vst1q_u8(reinterpret_cast<uint8_t *>(os.PushWithSlack(length, 16)), s);
                 p += length;
             }
             return p;
