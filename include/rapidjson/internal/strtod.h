@@ -234,6 +234,11 @@ inline double StrtodFullPrecision(double d, int p, const Ch* decimals, size_t le
     if (StrtodFast(d, p, &result))
         return result;
 
+    // The int arithmetic below needs a digit count well below INT_MAX (decimalPosition > length only after
+    // the 32-bit stack counter wraps); keep the normal-precision value for such literals.
+    if (length > static_cast<size_t>(INT_MAX) - 1024 || decimalPosition > length)
+        return StrtodNormalPrecision(d, p);
+
     RAPIDJSON_ASSERT(length <= INT_MAX);
     int dLen = static_cast<int>(length);
 
@@ -241,7 +246,10 @@ inline double StrtodFullPrecision(double d, int p, const Ch* decimals, size_t le
     RAPIDJSON_ASSERT(length - decimalPosition <= INT_MAX);
     int dExpAdjust = static_cast<int>(length - decimalPosition);
 
-    RAPIDJSON_ASSERT(exp >= INT_MIN + dExpAdjust);
+    // ParseNumber keeps exp + expFrac within int, but expFrac skips fraction digits past the 17th,
+    // so exp - dExpAdjust can be below INT_MIN. Such a number is below 1e-324, i.e. zero.
+    if (static_cast<int64_t>(exp) - dExpAdjust + dLen <= -324)
+        return 0.0;
     int dExp = exp - dExpAdjust;
 
     // Make sure length+dExp does not overflow
