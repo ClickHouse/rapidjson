@@ -764,8 +764,12 @@ public:
                 SetStringRaw(StringRef(rhs.GetString(), rhs.GetStringLength()), allocator);
             break;
         default:
-            data_.f.flags = rhs.data_.f.flags;
-            data_  = *reinterpret_cast<const Data*>(&rhs.data_);
+            if (rhs.HasNumberText())
+                SetDoubleWithTextRaw(rhs.data_.n.d, rhs.GetNumberText(), rhs.GetNumberTextLength(), allocator);
+            else {
+                data_.f.flags = rhs.data_.f.flags;
+                data_  = *reinterpret_cast<const Data*>(&rhs.data_);
+            }
             break;
         }
     }
@@ -829,6 +833,9 @@ public:
 
     //! Constructor for double value.
     explicit GenericValue(double d) RAPIDJSON_NOEXCEPT : data_() { data_.n.d = d; data_.f.flags = kNumberDoubleFlag; }
+
+    //! Constructor for a double that keeps a copy of its text (see \c GetNumberText()).
+    GenericValue(double d, const Ch* text, SizeType length, Allocator& allocator) : data_() { SetDoubleWithTextRaw(d, text, length, allocator); }
 
     //! Constructor for float value.
     explicit GenericValue(float f) RAPIDJSON_NOEXCEPT : data_() { data_.n.d = static_cast<double>(f); data_.f.flags = kNumberDoubleFlag; }
@@ -901,6 +908,12 @@ public:
             case kCopyStringFlag:
                 if (Allocator::kNeedFree) { // Shortcut by Allocator's trait
                     Allocator::Free(const_cast<Ch*>(GetStringPointer()));
+                }
+                break;
+
+            case kNumberDoubleTextFlag:
+                if (Allocator::kNeedFree) { // Shortcut by Allocator's trait
+                    Allocator::Free(const_cast<SizeType*>(GetNumberTextPointer()));
                 }
                 break;
 
@@ -1845,6 +1858,15 @@ public:
     GenericValue& SetDouble(double d)       { this->~GenericValue(); new (this) GenericValue(d);    return *this; }
     GenericValue& SetFloat(float f)         { this->~GenericValue(); new (this) GenericValue(static_cast<double>(f)); return *this; }
 
+    //! Whether the value is a double that keeps the text it was parsed from (see \ref kParseNumberTextFlag).
+    bool HasNumberText() const { return (data_.f.flags & kTextFlag) != 0; }
+
+    //! Get the text a double was parsed from, null-terminated, or 0 if it does not keep one.
+    const Ch* GetNumberText() const { return HasNumberText() ? reinterpret_cast<const Ch*>(GetNumberTextPointer() + 1) : 0; }
+
+    //! Get the length of \c GetNumberText(), or 0 if the value does not keep a text.
+    SizeType GetNumberTextLength() const { return HasNumberText() ? *GetNumberTextPointer() : 0; }
+
     //@}
 
     //!@name String
@@ -1999,6 +2021,7 @@ private:
         kStringFlag     = 0x0400,
         kCopyFlag       = 0x0800,
         kInlineStrFlag  = 0x1000,
+        kTextFlag       = 0x2000,
 
         // Initial flags of different types.
         kNullFlag = kNullType,
@@ -2010,6 +2033,7 @@ private:
         kNumberInt64Flag = static_cast<int>(kNumberType) | static_cast<int>(kNumberFlag | kInt64Flag),
         kNumberUint64Flag = static_cast<int>(kNumberType) | static_cast<int>(kNumberFlag | kUint64Flag),
         kNumberDoubleFlag = static_cast<int>(kNumberType) | static_cast<int>(kNumberFlag | kDoubleFlag),
+        kNumberDoubleTextFlag = static_cast<int>(kNumberType) | static_cast<int>(kNumberFlag | kDoubleFlag | kTextFlag),
         kNumberAnyFlag = static_cast<int>(kNumberType) | static_cast<int>(kNumberFlag | kIntFlag | kInt64Flag | kUintFlag | kUint64Flag | kDoubleFlag),
         kConstStringFlag = static_cast<int>(kStringType) | static_cast<int>(kStringFlag),
         kCopyStringFlag = static_cast<int>(kStringType) | static_cast<int>(kStringFlag | kCopyFlag),
@@ -2083,6 +2107,12 @@ private:
         double d;
     };  // 8 bytes
 
+    // A double with kTextFlag. The text is allocated as [SizeType length][Ch text[length]][Ch 0].
+    struct NumberText {
+        Number n;
+        SizeType* text;
+    };  // 12 or 16 bytes in 32-bit mode, 16 bytes in 64-bit mode
+
     struct ObjectData {
         SizeType size;
         SizeType capacity;
@@ -2099,6 +2129,7 @@ private:
         String s;
         ShortString ss;
         Number n;
+        NumberText t;
         ObjectData o;
         ArrayData a;
         Flag f;
@@ -2117,6 +2148,7 @@ private:
     RAPIDJSON_FORCEINLINE GenericValue* SetElementsPointer(GenericValue* elements) { return RAPIDJSON_SETPOINTER(GenericValue, data_.a.elements, elements); }
     RAPIDJSON_FORCEINLINE Member* GetMembersPointer() const { return RAPIDJSON_GETPOINTER(Member, data_.o.members); }
     RAPIDJSON_FORCEINLINE Member* SetMembersPointer(Member* members) { return RAPIDJSON_SETPOINTER(Member, data_.o.members, members); }
+    RAPIDJSON_FORCEINLINE const SizeType* GetNumberTextPointer() const { return RAPIDJSON_GETPOINTER(SizeType, data_.t.text); }
 
 #if RAPIDJSON_USE_MEMBERSMAP
 
@@ -2454,6 +2486,18 @@ private:
             std::memcpy(str, s, s.length * sizeof(Ch));
         }
         str[s.length] = '\0';
+    }
+
+    //! Initialize this value as a double with a copy of its text
+    void SetDoubleWithTextRaw(double d, const Ch* text, SizeType length, Allocator& allocator) {
+        SizeType* p = static_cast<SizeType*>(allocator.Malloc(sizeof(SizeType) + (static_cast<size_t>(length) + 1) * sizeof(Ch)));
+        *p = length;
+        Ch* str = reinterpret_cast<Ch*>(p + 1);
+        std::memcpy(str, text, length * sizeof(Ch));
+        str[length] = '\0';
+        data_.n.d = d;
+        data_.f.flags = kNumberDoubleTextFlag;
+        RAPIDJSON_SETPOINTER(SizeType, data_.t.text, p);  // After the flags: it keeps their bits.
     }
 
     //! Assignment without calling destructor
@@ -2825,6 +2869,7 @@ public:
     bool Int64(int64_t i) { new (stack_.template Push<ValueType>()) ValueType(i); return true; }
     bool Uint64(uint64_t i) { new (stack_.template Push<ValueType>()) ValueType(i); return true; }
     bool Double(double d) { new (stack_.template Push<ValueType>()) ValueType(d); return true; }
+    bool DoubleWithText(double d, const Ch* str, SizeType length, bool) { new (stack_.template Push<ValueType>()) ValueType(d, str, length, GetAllocator()); return true; }
 
     bool RawNumber(const Ch* str, SizeType length, bool copy) { 
         if (copy) 

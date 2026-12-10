@@ -120,6 +120,7 @@ Parse flags                   | Meaning
 `kParseTrailingCommasFlag`    | Allow trailing commas at the end of objects and arrays (relaxed JSON syntax).
 `kParseNanAndInfFlag`         | Allow parsing `NaN`, `Inf`, `Infinity`, `-Inf` and `-Infinity` as `double` values (relaxed JSON syntax).
 `kParseEscapedApostropheFlag` | Allow escaped apostrophe `\'` in strings (relaxed JSON syntax).
+`kParseNumberTextFlag`        | Keep the text of each `double` (a number with a fraction or an exponent, or an integer that does not fit into 64 bits): the reader calls `DoubleWithText()` instead of `Double()`, and the `Value` keeps a copy, returned by `GetNumberText()`. `NaN` and `Infinity` keep no text, and `kParseNumbersAsStringsFlag` takes precedence. A handler that does not derive from `BaseReaderHandler` must implement `DoubleWithText()`.
 
 By using a non-type template parameter, instead of a function parameter, C++ compiler can generate code which is optimized for specified combinations, improving speed, and reducing code size (if only using a single specialization). The downside is the flags needed to be determined in compile-time.
 
