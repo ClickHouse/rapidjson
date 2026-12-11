@@ -550,7 +550,7 @@ public:
         \param stackCapacity stack capacity in bytes for storing a single decoded string.  (Only use for non-destructive parsing)
     */
     GenericReader(StackAllocator* stackAllocator = 0, size_t stackCapacity = kDefaultStackCapacity) :
-        stack_(stackAllocator, stackCapacity), parseResult_(), state_(IterativeParsingStartState), numberTextStack_(stackAllocator, stackCapacity) {}
+        numberTextStack_(stackAllocator, stackCapacity), stack_(stackAllocator, stackCapacity), parseResult_(), state_(IterativeParsingStartState) {}
 
     //! Parse JSON text.
     /*! \tparam parseFlags Combination of \ref ParseFlag.
@@ -2303,10 +2303,12 @@ private:
     }
 
     static const size_t kDefaultStackCapacity = 256;    //!< Default stack capacity in bytes for storing a single decoded string.
+    // Declared first: with the reader at the bottom of the frame of GenericDocument::ParseStream, stack_ (updated
+    // per character by ParseString) has the same address relative to the caller's stack as without this member.
+    internal::Stack<StackAllocator> numberTextStack_;  //!< The text of the number being parsed, with kParseNumberTextFlag.
     internal::Stack<StackAllocator> stack_;  //!< A stack for storing decoded string temporarily during non-destructive parsing.
     ParseResult parseResult_;
     IterativeParsingState state_;
-    internal::Stack<StackAllocator> numberTextStack_;  //!< The text of the number being parsed, with kParseNumberTextFlag.
 }; // class GenericReader
 
 //! Reader with UTF8 encoding and default allocator.
