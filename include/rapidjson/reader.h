@@ -155,6 +155,7 @@ enum ParseFlag {
     kParseTrailingCommasFlag = 128, //!< Allow trailing commas at the end of objects and arrays.
     kParseNanAndInfFlag = 256,      //!< Allow parsing NaN, Inf, Infinity, -Inf and -Infinity as doubles.
     kParseEscapedApostropheFlag = 512,  //!< Allow escaped apostrophe in strings.
+    kParseNumberTextFlag = 1024,    //!< Pass the text of each double to the handler (DoubleWithText), so that GenericValue keeps it (GetNumberText).
     kParseDefaultFlags = RAPIDJSON_PARSE_DEFAULT_FLAGS  //!< Default parse flags. Can be customized by defining RAPIDJSON_PARSE_DEFAULT_FLAGS
 };
 
@@ -176,6 +177,8 @@ concept Handler {
     bool Int64(int64_t i);
     bool Uint64(uint64_t i);
     bool Double(double d);
+    /// enabled via kParseNumberTextFlag instead of Double(d), str is the text of the number, not null-terminated (use length)
+    bool DoubleWithText(double d, const Ch* str, SizeType length, bool copy);
     /// enabled via kParseNumbersAsStringsFlag, string is not null-terminated (use length)
     bool RawNumber(const Ch* str, SizeType length, bool copy);
     bool String(const Ch* str, SizeType length, bool copy);
@@ -208,6 +211,8 @@ struct BaseReaderHandler {
     bool Int64(int64_t) { return static_cast<Override&>(*this).Default(); }
     bool Uint64(uint64_t) { return static_cast<Override&>(*this).Default(); }
     bool Double(double) { return static_cast<Override&>(*this).Default(); }
+    /// enabled via kParseNumberTextFlag instead of Double(d), str is the text of the number, not null-terminated (use length)
+    bool DoubleWithText(double d, const Ch*, SizeType, bool) { return static_cast<Override&>(*this).Double(d); }
     /// enabled via kParseNumbersAsStringsFlag, string is not null-terminated (use length)
     bool RawNumber(const Ch* str, SizeType len, bool copy) { return static_cast<Override&>(*this).String(str, len, copy); }
     bool String(const Ch*, SizeType, bool) { return static_cast<Override&>(*this).Default(); }
@@ -545,7 +550,7 @@ public:
         \param stackCapacity stack capacity in bytes for storing a single decoded string.  (Only use for non-destructive parsing)
     */
     GenericReader(StackAllocator* stackAllocator = 0, size_t stackCapacity = kDefaultStackCapacity) :
-        stack_(stackAllocator, stackCapacity), parseResult_(), state_(IterativeParsingStartState) {}
+        numberTextStack_(stackAllocator, stackCapacity), stack_(stackAllocator, stackCapacity), parseResult_(), state_(IterativeParsingStartState) {}
 
     //! Parse JSON text.
     /*! \tparam parseFlags Combination of \ref ParseFlag.
@@ -1464,17 +1469,87 @@ private:
         RAPIDJSON_FORCEINLINE Ch Take() { return Base::TakePush(); }
     };
 
+    // The input of ParseNumber. With keepText, it also records every character taken from the input in
+    // numberTextStack_ and passes the text with the Double event (DoubleWithText). Without it, it is the
+    // input stream itself.
+    template<typename InputStream, bool keepText>
+    class NumberTextStream;
+
+    template<typename InputStream>
+    class NumberTextStream<InputStream, false> {
+    public:
+        typedef InputStream Stream;
+
+        NumberTextStream(GenericReader& reader, InputStream& s) : is(s) { (void)reader; }
+
+        Stream& Get() { return is; }
+        void Pop() {}
+
+        template<typename Handler>
+        bool Double(Handler& handler, double d) { return handler.Double(d); }
+
+    private:
+        NumberTextStream& operator=(const NumberTextStream&);
+
+        InputStream& is;
+    };
+
+    template<typename InputStream>
+    class NumberTextStream<InputStream, true> {
+    public:
+        typedef NumberTextStream Stream;
+        typedef typename InputStream::Ch Ch;
+        typedef typename TargetEncoding::Ch TextCharacter;
+
+        NumberTextStream(GenericReader& reader, InputStream& s) : is(s), stackStream(reader.numberTextStack_), text(0), length(0) {
+            reader.numberTextStack_.Clear();  // Drop what a number that failed to parse left there.
+        }
+
+        Stream& Get() { return *this; }
+
+        RAPIDJSON_FORCEINLINE Ch Peek() const { return is.Peek(); }
+        RAPIDJSON_FORCEINLINE Ch Take() {
+            // Only ASCII characters are taken: digits, sign, '.', 'e' and the letters of NaN and Infinity.
+            stackStream.Put(static_cast<TextCharacter>(is.Peek()));
+            return is.Take();
+        }
+        size_t Tell() { return is.Tell(); }
+
+        void Pop() {
+            length = static_cast<SizeType>(stackStream.Length());
+            text = stackStream.Pop();
+        }
+
+        // The text stays valid until the next number is parsed.
+        template<typename Handler>
+        bool Double(Handler& handler, double d) { return handler.DoubleWithText(d, text, length, true); }
+
+    private:
+        NumberTextStream(const NumberTextStream&);
+        NumberTextStream& operator=(const NumberTextStream&);
+
+        InputStream& is;
+        StackStream<TextCharacter> stackStream;
+        const TextCharacter* text;
+        SizeType length;
+    };
+
     template<unsigned parseFlags, typename InputStream, typename Handler>
     void ParseNumber(InputStream& is, Handler& handler) {
         typedef typename internal::SelectIf<internal::BoolType<(parseFlags & kParseNumbersAsStringsFlag) != 0>, typename TargetEncoding::Ch, char>::Type NumberCharacter;
 
         internal::StreamLocalCopy<InputStream> copy(is);
-        NumberStream<InputStream, NumberCharacter,
+        // kParseNumbersAsStringsFlag already passes the text of every number.
+        typedef NumberTextStream<InputStream,
+            (parseFlags & kParseNumberTextFlag) != 0 &&
+                (parseFlags & kParseNumbersAsStringsFlag) == 0> TextStream;
+        TextStream text(*this, copy.s);
+        NumberStream<typename TextStream::Stream, NumberCharacter,
             ((parseFlags & kParseNumbersAsStringsFlag) != 0) ?
                 ((parseFlags & kParseInsituFlag) == 0) :
                 ((parseFlags & kParseFullPrecisionFlag) != 0),
             (parseFlags & kParseNumbersAsStringsFlag) != 0 &&
-                (parseFlags & kParseInsituFlag) == 0> s(*this, copy.s);
+                (parseFlags & kParseInsituFlag) == 0> s(*this, text.Get());
 
         size_t startOffset = s.Tell();
         double d = 0.0;
@@ -1577,7 +1652,9 @@ private:
         // Force double for big integer
         if (useDouble) {
             while (RAPIDJSON_LIKELY(s.Peek() >= '0' && s.Peek() <= '9')) {
-                d = d * 10 + (s.TakePush() - '0');
+                // Read the digit before the multiply-add, so that FMA contraction does not depend on the stream.
+                const int digit = static_cast<int>(s.TakePush() - '0');
+                d = d * 10 + digit;
             }
         }
 
@@ -1617,7 +1694,8 @@ private:
 
             while (RAPIDJSON_LIKELY(s.Peek() >= '0' && s.Peek() <= '9')) {
                 if (significandDigit < 17) {
-                    d = d * 10.0 + (s.TakePush() - '0');
+                    const int digit = static_cast<int>(s.TakePush() - '0');
+                    d = d * 10.0 + digit;
                     --expFrac;
                     if (RAPIDJSON_LIKELY(d > 0.0))
                         significandDigit++;
@@ -1708,6 +1786,7 @@ private:
         else {
            size_t length = s.Length();
            const NumberCharacter* decimal = s.Pop();  // Pop stack no matter if it will be used or not.
+           text.Pop();  // Likewise.
 
            if (useDouble) {
                int p = exp + expFrac;
@@ -1723,7 +1802,7 @@ private:
                    RAPIDJSON_PARSE_ERROR(kParseErrorNumberTooBig, startOffset);
                }
 
-               cont = handler.Double(minus ? -d : d);
+               cont = text.Double(handler, minus ? -d : d);
            }
            else if (useNanOrInf) {
                cont = handler.Double(d);
@@ -2224,6 +2303,9 @@ private:
     }
 
     static const size_t kDefaultStackCapacity = 256;    //!< Default stack capacity in bytes for storing a single decoded string.
+    // Declared first: with the reader at the bottom of the frame of GenericDocument::ParseStream, stack_ (updated
+    // per character by ParseString) has the same address relative to the caller's stack as without this member.
+    internal::Stack<StackAllocator> numberTextStack_;  //!< The text of the number being parsed, with kParseNumberTextFlag.
     internal::Stack<StackAllocator> stack_;  //!< A stack for storing decoded string temporarily during non-destructive parsing.
     ParseResult parseResult_;
     IterativeParsingState state_;
